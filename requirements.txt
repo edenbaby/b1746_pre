@@ -1,1 +1,2 @@
 pytubefix>=8.2.0
+rich>=13.7.0
