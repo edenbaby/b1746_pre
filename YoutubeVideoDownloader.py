@@ -4,10 +4,24 @@ from enum import Enum
 from pathlib import Path
 from datetime import date, datetime
 from pytubefix import YouTube, Playlist, Channel
+from rich.console import Console
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, DownloadColumn, TransferSpeedColumn, TimeRemainingColumn
 
 
 VALID_VIDEO_FILE_TYPES = 'mp4', 'mov', 'avi', 'mkv', 'wmv', 'webm'
 VALID_AUDIO_FILE_TYPES = 'mp3', 'wav', 'aac', 'ogg', 'wma', 'flac', 'm4a'
+
+console = Console()
+
+def print_banner():
+    banner = r"""
+  __   __         _           _        _              _           
+  \ \ / /__  _ __| |_ ___  __| |   ___| |_ ___   ___ | | ___  ___ 
+   \ V / _ \| '__| __/ _ \/ _` |  / __| __/ _ \ / _ \| |/ _ \/ __|
+    | | (_) | |  | ||  __/ (_| | | (__| || (_) | (_) | |  __/\__ \
+    |_|\___/|_|   \__\___|\__,_|  \___|\__\___/ \___/|_|\___||___/
+    """
+    console.print(f"[bold cyan]{banner}[/]")
 
 # Enum for different file types
 class FileType(Enum):
@@ -25,14 +39,15 @@ def filetypechange(dir_path: Path, file_extension: str):
 # zips up all files within the download folder, and deletes the original directory
 def filezip(dir_path: Path):
     zip_path = dir_path.with_suffix('.zip')
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-        for file in dir_path.rglob('*'):
-            if file.is_file():
+    files = [f for f in dir_path.rglob('*') if f.is_file()]
+    with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), BarColumn(), TimeRemainingColumn(), transient=True) as progress:
+        task = progress.add_task("Zipping files", total=len(files))
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            for file in files:
                 relative_path = file.relative_to(dir_path)
-                print(f"Adding {file} to archive.")
                 zip_file.write(file, arcname=relative_path)
-    print(f"{zip_path} created successfully.")
-    # Deletes the original folder
+                progress.advance(task, 1)
+    console.print(f"[green]{zip_path} created successfully.[/]")
     shutil.rmtree(dir_path)
 
 # Getting the location of the py file and getting, or creating, the initial directory to store the downloads
@@ -44,7 +59,7 @@ def get_download_folder(base_path: Path) -> Path:
         dir_path.mkdir()
         return dir_path
     except Exception as e:
-        print(f"ERROR! Couldn't make download folder. Aborting. {e}")
+        console.print(f"ERROR! Couldn't make download folder. Aborting. {e}", style="red")
         exit(-1)
 
 # Get a valid file extension from the user
@@ -78,7 +93,7 @@ def get_audio_stream(yt, target_extension):
     if stream:
         return stream
     else:
-        print(f"No {target_extension} streams available. Choosing the next best option.")
+        console.print(f"No {target_extension} streams available. Choosing the next best option.", style="yellow")
         return yt.streams.get_audio_only()
 
 # Get the highest quality video stream available that has embedded audio audio, of requested type if available
@@ -87,7 +102,7 @@ def get_video_stream(yt, target_extension):
     if streams:
         return streams.get_highest_resolution()
     else:
-        print(f"No {target_extension} streams available. Choosing the next best option.")
+        console.print(f"No {target_extension} streams available. Choosing the next best option.", style="yellow")
         return yt.streams.filter(progressive=True).get_highest_resolution()
 
 # Get the appropriate audio or video stream
@@ -101,39 +116,64 @@ def get_stream(yt, file_type, target_extension):
 
 # Download a single video from a specified url
 def download_single(url, file_type, target_extension, dir_path: Path):
-    yt = YouTube(url)
-    print(f"Downloading: {yt.title}")
-    stream = get_stream(yt, file_type, target_extension)
-    if stream is not None:
-        try:
-            stream.download(output_path=str(dir_path))
-            print(f"{yt.title} downloaded successfully")
-        except Exception as e:
-            print(f"{yt.title} was not downloaded")
-            print(e)
-    else:
-        print(f"No suitable stream found for {yt.title}. Skipping download.")
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        DownloadColumn(),
+        TransferSpeedColumn(),
+        TimeRemainingColumn(),
+        transient=True,
+    ) as progress:
+        progress_task = None
+
+        def on_progress(stream, chunk, bytes_remaining):
+            nonlocal progress_task
+            total = getattr(stream, "filesize", None) or getattr(stream, "filesize_approx", None)
+            if total is None:
+                return
+            if progress_task is None:
+                progress_task = progress.add_task(f"Downloading {yt.title}", total=total)
+            downloaded = total - bytes_remaining
+            progress.update(progress_task, completed=downloaded)
+
+        yt = YouTube(url, on_progress_callback=on_progress)
+        console.print(f"Downloading: [bold yellow]{yt.title}[/]")
+        stream = get_stream(yt, file_type, target_extension)
+        if stream is not None:
+            try:
+                stream.download(output_path=str(dir_path))
+                console.print(f"[green]✓[/green] {yt.title} downloaded successfully")
+            except Exception as e:
+                console.print(f"[red]✖[/red] {yt.title} was not downloaded")
+                console.print(f"[red]{e}[/]")
+        else:
+            console.print(f"[red]No suitable stream found for {yt.title}. Skipping download.[/]")
 
 # Download all videos from a given playlist
 def download_playlist(playlist_url, file_type, target_extension, dir_path: Path):
     playlist = Playlist(playlist_url)
-    print(f"Downloading videos from {playlist.title}")
-    for url in playlist.video_urls:
+    total = len(playlist.video_urls)
+    console.print(f"[bold]Downloading videos from[/] [yellow]{playlist.title}[/] ([cyan]{total}[/])")
+    for idx, url in enumerate(playlist.video_urls, start=1):
+        console.print(f"[blue]{idx}/{total}[/] {url}")
         download_single(url, file_type, target_extension, dir_path)
 
 # Download all videos from a given channel
 def download_channel(url, file_type, target_extension, dir_path: Path):
     channel = Channel(url)
-    print(f'Downloading videos by: {channel.channel_name}')
-    # Check if all video urls available
-    for url in channel.video_urls:
-        print(url)
+    console.print(f'Downloading videos by: [yellow]{channel.channel_name}[/]')
+    urls = list(channel.video_urls)
+    total = len(urls)
+    for idx, url in enumerate(urls, start=1):
+        console.print(f"[blue]{idx}/{total}[/] {url}")
         download_single(url, file_type, target_extension, dir_path)
     for item in channel.home:
         if isinstance(item, Playlist):
             download_playlist(item.playlist_url, file_type, target_extension, dir_path)
 
 def main():
+    print_banner()
     base_path = Path(__file__).resolve().parent
     dir_path = get_download_folder(base_path)
 
